@@ -23,6 +23,8 @@ public:
         int num_q_tokens_total;
         int* context_lens;
         int* indices;
+        int* cu_seqlens;
+        int num_segments;
         int* schedule_meta;
 
         LaunchArgs launch_args;
@@ -47,7 +49,8 @@ static void __instantiate_kernel() {{
     static void launch_impl(const KernelHandle& kernel, const LaunchConfigHandle& config, Args args) {
         DG_CUDA_UNIFIED_CHECK(launch_kernel(kernel, config,
             args.num_requests, args.num_q_tokens_total,
-            args.context_lens, args.indices, args.schedule_meta
+            args.context_lens, args.indices, args.cu_seqlens,
+            static_cast<uint32_t>(args.num_segments), args.schedule_meta
         ));
     }
 };
@@ -57,11 +60,16 @@ static void sm100_paged_mqa_logits_metadata(const torch::Tensor& context_lens,
                                             const int& num_requests, const int& num_q_tokens_total,
                                             const int& next_n, const int& num_sms,
                                             const bool& is_context_lens_2d, const bool& is_varlen,
-                                            const int* indices_ptr) {
+                                            const int* indices_ptr,
+                                            const int* cu_seqlens_ptr, const int& num_segments) {
     constexpr int split_kv = 256;
     const int num_threads = 256;
-    // smem: prefix_work[num_requests] + request_q_token_start[num_requests]
-    const int smem_size = 2 * num_requests * static_cast<int>(sizeof(int));
+    // smem: prefix_work[smem_requests] + request_info[smem_requests].
+    // On the cu_seqlens fast-path the number of logical requests equals num_segments
+    // (the trailing-total prefix sum has length num_segments + 1); otherwise it is
+    // bounded by num_requests, which is what the indices/non-varlen paths scan.
+    const int smem_requests = (is_varlen and cu_seqlens_ptr != nullptr) ? num_segments : num_requests;
+    const int smem_size = 2 * smem_requests * static_cast<int>(sizeof(int));
     DG_HOST_ASSERT(smem_size <= SM100ArchSpec::smem_capacity);
 
     const SM100PagedMQALogitsMetadataRuntime::Args args = {
@@ -74,6 +82,8 @@ static void sm100_paged_mqa_logits_metadata(const torch::Tensor& context_lens,
         .num_q_tokens_total = num_q_tokens_total,
         .context_lens = context_lens.data_ptr<int>(),
         .indices = const_cast<int*>(indices_ptr),
+        .cu_seqlens = const_cast<int*>(cu_seqlens_ptr),
+        .num_segments = num_segments,
         .schedule_meta = schedule_meta.data_ptr<int>(),
         .launch_args = LaunchArgs(1, num_threads, smem_size)
     };
@@ -319,6 +329,8 @@ public:
         void* logits;
         int* block_table;
         int* indices;
+        int* cu_seqlens;
+        int num_segments;
         int* schedule_meta;
 
         CUtensorMap tensor_map_q;
@@ -370,7 +382,9 @@ static void __instantiate_kernel() {{
             args.num_q_tokens_total,
             args.logits_stride, args.block_table_stride,
             args.context_lens, args.logits,
-            args.block_table, args.indices, args.schedule_meta,
+            args.block_table, args.indices,
+            args.cu_seqlens, args.num_segments,
+            args.schedule_meta,
             args.tensor_map_q, args.tensor_map_sf_q,
             args.tensor_map_kv, args.tensor_map_sf_kv,
             args.tensor_map_weights
@@ -386,7 +400,8 @@ static void sm100_paged_mqa_logits(const torch::Tensor& q,
                                    const torch::Tensor& context_lens,
                                    const torch::Tensor& logits,
                                    const torch::Tensor& block_table,
-                                   const torch::Tensor& indices,
+                                   const std::optional<torch::Tensor>& indices,
+                                   const std::optional<torch::Tensor>& cu_seqlens,
                                    const torch::Tensor& schedule_meta,
                                    const at::ScalarType& logits_dtype,
                                    const int& num_requests, const int& num_q_tokens_total,
@@ -448,6 +463,14 @@ static void sm100_paged_mqa_logits(const torch::Tensor& q,
 
     const int smem_size = get_mqa_logits_smem_size(num_heads, head_dim, is_mx_sf, qk_dtype);
 
+    // SM100 varlen supports two mutually-exclusive request-geometry sources:
+    //   * indices    — per-token routing tensor (segments = maximal runs of equal ids);
+    //   * cu_seqlens — trailing-total exclusive prefix sum, length num_segments + 1,
+    //                  read directly by the scheduler (no device-side search).
+    const int* indices_ptr = (is_varlen and indices.has_value()) ? indices.value().data_ptr<int>() : nullptr;
+    const int* cu_seqlens_ptr = (is_varlen and cu_seqlens.has_value()) ? cu_seqlens.value().data_ptr<int>() : nullptr;
+    const int num_segments = cu_seqlens.has_value() ? static_cast<int>(cu_seqlens.value().size(0)) - 1 : 0;
+
     const SM100PagedMQALogitsRuntime::Args args = {
         .num_q_tokens_total = num_q_tokens_total,
         .tokens_per_request = tokens_per_request,
@@ -466,7 +489,9 @@ static void sm100_paged_mqa_logits(const torch::Tensor& q,
         .context_lens = context_lens.data_ptr<int>(),
         .logits = logits.data_ptr(),
         .block_table = block_table.data_ptr<int>(),
-        .indices = is_varlen ? indices.data_ptr<int>() : nullptr,
+        .indices = const_cast<int*>(indices_ptr),
+        .cu_seqlens = const_cast<int*>(cu_seqlens_ptr),
+        .num_segments = num_segments,
         .schedule_meta = schedule_meta.data_ptr<int>(),
         .tensor_map_q = tensor_map_q,
         .tensor_map_sf_q = tensor_map_sf_q,

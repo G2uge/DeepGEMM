@@ -563,6 +563,7 @@ void sm100_paged_mqa_logits(const uint32_t num_q_tokens_total,
                             const uint32_t logits_stride, const uint32_t block_table_stride,
                             const uint32_t* context_lens, logits_dtype_t* logits,
                             const uint32_t* block_table, const uint32_t* indices,
+                            const uint32_t* cu_seqlens, const uint32_t num_segments,
                             const uint32_t* schedule_meta,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_q,
                             const __grid_constant__ cute::TmaDescriptor tensor_map_sf_q,
@@ -577,6 +578,7 @@ void sm100_paged_mqa_logits(const uint32_t num_q_tokens_total,
         return sched::SM100PagedMQALogitsScheduler<kTokensPerRequest, kIsContextLens2D, kIsVarlen,
                                                    kNumHeads, SPLIT_KV, PAGE_KV, kSplitsPerChunk>(
             sm_idx, context_lens, schedule_meta, indices,
+            cu_seqlens, num_segments,
             block_table, block_table_stride, num_q_tokens_total);
     };
 

@@ -181,33 +181,62 @@ static torch::Tensor fp8_fp4_mqa_logits(const std::tuple<torch::Tensor, std::opt
     return logits;
 }
 
-static torch::Tensor get_paged_mqa_logits_metadata(const torch::Tensor& context_lens, int block_kv, int num_sms, const std::optional<torch::Tensor>& indices) {
+static torch::Tensor get_paged_mqa_logits_metadata(const torch::Tensor& context_lens, int block_kv, int num_sms, const std::optional<torch::Tensor>& indices, const std::optional<torch::Tensor>& cu_seqlens) {
     // NOTES: Only 2D context lens is supported for now
     DG_HOST_ASSERT(context_lens.dim() == 2);
     const bool is_context_lens_2d = true;
     const int batch_size = context_lens.size(0);
     const int next_n = context_lens.size(1);
-    const bool is_varlen = indices.has_value();
+    // cu_seqlens alone is enough to trigger the varlen path: the metadata kernel
+    // reads segment geometry from cu_seqlens directly (fast-path), no indices needed.
+    const bool is_varlen = indices.has_value() or cu_seqlens.has_value();
     DG_HOST_ASSERT(context_lens.scalar_type() == torch::kInt);
     DG_HOST_ASSERT(context_lens.is_contiguous());
 
     // Create metadata tensor
     auto schedule_metadata = torch::empty({num_sms + 1, 2}, context_lens.options());
 
+    // Optional cu_seqlens fast-path (varlen only): trailing-total exclusive prefix sum,
+    // length num_segments + 1 (cu_seqlens[r] = request r's first q-token, and
+    // cu_seqlens[num_segments] == total q token count). When present, the metadata
+    // kernel reads segment geometry from it directly and skips the parallel segment
+    // identification over `indices`.
+    const int* cu_seqlens_ptr = nullptr;
+    int num_segments = 0;
+    if (cu_seqlens.has_value()) {
+        const auto& cu = cu_seqlens.value();
+        DG_HOST_ASSERT(cu.dim() == 1 and cu.size(0) >= 2);
+        DG_HOST_ASSERT(cu.is_contiguous());
+        DG_HOST_ASSERT(cu.scalar_type() == torch::kInt);
+        cu_seqlens_ptr = cu.data_ptr<int>();
+        num_segments = static_cast<int>(cu.size(0)) - 1;
+    }
+
     // Dispatch implementation
     const auto arch_major = device_runtime->get_arch_major();
     if (is_varlen) {
-        const auto& indices_tensor = indices.value();
         DG_HOST_ASSERT(arch_major == 10 and next_n == 1 and (block_kv == 32 or block_kv == 64 or block_kv == 128));
-        DG_HOST_ASSERT(indices_tensor.dim() == 1 and indices_tensor.size(0) == batch_size);
-        DG_HOST_ASSERT(indices_tensor.is_contiguous());
-        DG_HOST_ASSERT(indices_tensor.scalar_type() == torch::kInt);
-        sm100_paged_mqa_logits_metadata(context_lens, schedule_metadata, batch_size, batch_size * next_n, next_n, num_sms, is_context_lens_2d, true, indices_tensor.data_ptr<int>());
+        // cu_seqlens fast-path: geometry read directly from cu_seqlens, indices not needed.
+        // indices path: identify segments in parallel over the per-token routing tensor.
+        const int* indices_data = nullptr;
+        if (indices.has_value()) {
+            const auto& indices_tensor = indices.value();
+            DG_HOST_ASSERT(indices_tensor.dim() == 1 and indices_tensor.size(0) == batch_size);
+            DG_HOST_ASSERT(indices_tensor.is_contiguous());
+            DG_HOST_ASSERT(indices_tensor.scalar_type() == torch::kInt);
+            indices_data = indices_tensor.data_ptr<int>();
+        } else {
+            // cu_seqlens must cover all q tokens: cu_seqlens[num_segments] == batch_size
+            DG_HOST_ASSERT(cu_seqlens.has_value());
+        }
+        sm100_paged_mqa_logits_metadata(context_lens, schedule_metadata, batch_size, batch_size * next_n, next_n, num_sms, is_context_lens_2d, true, indices_data, cu_seqlens_ptr, num_segments);
     } else if (arch_major == 10) {
         DG_HOST_ASSERT(block_kv == 32 or block_kv == 64 or block_kv == 128);
-        sm100_paged_mqa_logits_metadata(context_lens, schedule_metadata, batch_size, batch_size * next_n, next_n, num_sms, is_context_lens_2d, false, nullptr);
+        DG_HOST_ASSERT(not cu_seqlens.has_value());  // cu_seqlens fast-path is varlen-only
+        sm100_paged_mqa_logits_metadata(context_lens, schedule_metadata, batch_size, batch_size * next_n, next_n, num_sms, is_context_lens_2d, false, nullptr, nullptr, 0);
     } else if (arch_major == 9) {
         DG_HOST_ASSERT(block_kv == 64);
+        DG_HOST_ASSERT(not cu_seqlens.has_value());
         sm90_paged_mqa_logits_metadata(context_lens, schedule_metadata, batch_size, next_n, block_kv, num_sms, is_context_lens_2d, false, nullptr);
     } else {
         DG_HOST_UNREACHABLE("Unsupported architecture");
@@ -225,7 +254,8 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(const std::tuple<torch::Tensor, st
                                               const int& max_context_len,
                                               const bool& clean_logits,
                                               const at::ScalarType& logits_dtype,
-                                              const std::optional<torch::Tensor>& indices) {
+                                              const std::optional<torch::Tensor>& indices,
+                                              const std::optional<torch::Tensor>& cu_seqlens) {
     const auto [q_fp, q_sf] = q;
     const auto qk_dtype = q_fp.scalar_type();
     const bool is_fp4 = qk_dtype == kPackedFP4;
@@ -297,14 +327,25 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(const std::tuple<torch::Tensor, st
     DG_HOST_ASSERT(block_table.stride(1) == 1);
     DG_HOST_ASSERT(block_table.scalar_type() == torch::kInt);
 
-    // Check indices
-    const bool is_varlen = indices.has_value();
-    const auto indices_tensor = indices.value_or(torch::Tensor());
-    if (is_varlen) {
+    // Check indices / cu_seqlens
+    // SM100 supports varlen logits with either a caller-provided per-token indices tensor
+    // or cu_seqlens alone. The cu_seqlens-only path is passed through directly; it must not
+    // synthesize indices on host because the SM100 scheduler resolves request geometry from
+    // cu_seqlens in device code.
+    const bool is_varlen = indices.has_value() or cu_seqlens.has_value();
+    torch::Tensor indices_tensor;
+    if (indices.has_value()) {
         DG_HOST_ASSERT(arch_major == 10 and next_n == 1);
+        indices_tensor = indices.value();
         DG_HOST_ASSERT(indices_tensor.dim() == 1 and indices_tensor.size(0) == batch_size);
         DG_HOST_ASSERT(indices_tensor.is_contiguous());
         DG_HOST_ASSERT(indices_tensor.scalar_type() == torch::kInt);
+    } else if (cu_seqlens.has_value()) {
+        DG_HOST_ASSERT(arch_major == 10 and next_n == 1);
+        const auto& cu = cu_seqlens.value();
+        DG_HOST_ASSERT(cu.dim() == 1 and cu.size(0) >= 2);  // trailing-total ABI: length == num_segments + 1
+        DG_HOST_ASSERT(cu.is_contiguous());
+        DG_HOST_ASSERT(cu.scalar_type() == torch::kInt);
     }
 
     // Check schedule metadata
@@ -336,7 +377,7 @@ static torch::Tensor fp8_fp4_paged_mqa_logits(const std::tuple<torch::Tensor, st
         DG_HOST_ASSERT(qk_dtype == torch::kFloat8_e4m3fn or qk_dtype == kPackedFP4);
         DG_HOST_ASSERT(num_heads == 8 or num_heads == 16 or num_heads == 32 or num_heads == 64);
         constexpr int splits_per_chunk = 16;
-        sm100_paged_mqa_logits(q_fp, q_sf, kv_cache, kv_cache_sf, weights, context_lens, logits, block_table, indices_tensor, schedule_meta,
+        sm100_paged_mqa_logits(q_fp, q_sf, kv_cache, kv_cache_sf, weights, context_lens, logits, block_table, indices, cu_seqlens, schedule_meta,
                                logits_dtype, batch_size, batch_size * next_n, next_n, num_heads, head_dim, num_kv_blocks, block_kv, is_context_lens_2d,
                                is_varlen, aligned_max_context_len, block_table_stride, num_sms, split_kv, splits_per_chunk,
                                is_mx_sf, qk_dtype);
@@ -382,10 +423,11 @@ static torch::Tensor fp8_paged_mqa_logits(const torch::Tensor& q,
                                           const torch::Tensor& schedule_meta,
                                           const int& max_context_len,
                                           const bool& clean_logits,
-                                          const std::optional<torch::Tensor>& indices) {
+                                          const std::optional<torch::Tensor>& indices,
+                                          const std::optional<torch::Tensor>& cu_seqlens) {
     return fp8_fp4_paged_mqa_logits(std::make_tuple(q, std::nullopt), fused_kv_cache, weights,
                                     context_lens, block_table, schedule_meta,
-                                    max_context_len, clean_logits, torch::kFloat, indices);
+                                    max_context_len, clean_logits, torch::kFloat, indices, cu_seqlens);
 }
 #endif
 
@@ -404,14 +446,16 @@ static void register_apis(pybind11::module_& m) {
           py::arg("logits_dtype") = torch::kFloat32);
     m.def("get_paged_mqa_logits_metadata", &get_paged_mqa_logits_metadata,
           py::arg("context_lens"), py::arg("block_kv"), py::arg("num_sms"),
-          py::arg("indices") = std::nullopt);
+          py::arg("indices") = std::nullopt,
+          py::arg("cu_seqlens") = std::nullopt);
     m.def("fp8_fp4_paged_mqa_logits", &fp8_fp4_paged_mqa_logits,
           py::arg("q"), py::arg("kv_cache"), py::arg("weights"),
           py::arg("context_lens"), py::arg("block_table"), py::arg("schedule_meta"),
           py::arg("max_context_len"),
           py::arg("clean_logits") = false,
           py::arg("logits_dtype") = torch::kFloat32,
-          py::arg("indices") = std::nullopt);
+          py::arg("indices") = std::nullopt,
+          py::arg("cu_seqlens") = std::nullopt);
     // Legacy API
     m.def("fp8_mqa_logits", &fp8_mqa_logits,
           py::arg("q"), py::arg("kv"), py::arg("weights"),
@@ -422,7 +466,8 @@ static void register_apis(pybind11::module_& m) {
           py::arg("q"), py::arg("kv_cache"), py::arg("weights"),
           py::arg("context_lens"), py::arg("block_table"), py::arg("schedule_meta"),
           py::arg("max_context_len"), py::arg("clean_logits") = false,
-          py::arg("indices") = std::nullopt);
+          py::arg("indices") = std::nullopt,
+          py::arg("cu_seqlens") = std::nullopt);
 #endif
 }
 
